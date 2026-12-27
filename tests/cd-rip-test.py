@@ -60,7 +60,8 @@ def cdparanoia_ran():
 
 
 cd = {"id": "abcdef123", "device": "/dev/sr9", "artist": "Someone", "album": "Something", "year": "",
-      "tracks": [{"number": 1, "title": "One"}, {"number": 2, "title": "Two"}]}
+      "tracks": [{"number": 1, "title": "One", "artist": "", "length": 60},
+                 {"number": 2, "title": "Two", "artist": "", "length": 60}]}
 out = mc.rip_track("/dev/sr9", cd, cd["tracks"][0], "flac", lambda: False)
 line = cdparanoia_ran()
 check("a track is ripped and saved with its name",
@@ -108,6 +109,8 @@ def look():
 
 
 if sys.argv[1:] == ["window"]:
+    # An error in something GTK calls would only be printed.
+    sys.excepthook = lambda kind, e, tb: check("no error in the window", False, f"{kind.__name__}: {e}")
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk
