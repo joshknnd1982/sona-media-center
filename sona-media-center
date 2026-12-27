@@ -283,6 +283,8 @@ CD:
   Rip the whole CD copies it into the Music folder, as
   Artist, Album, then the tracks, in the format chosen in Rip as:
   FLAC (the same quality as the CD), MP3, Ogg Vorbis or Opus.
+  Correct reading errors reads everything more than once, so that
+  scratches are not heard. Uncheck it to rip a clean CD a lot faster.
   Eject opens the drive.
 
 Albums, CDs and books:
@@ -1712,10 +1714,17 @@ def rip_path(cd, track, fmt):
                         artist, album, name + RIP_FORMATS[fmt][1])
 
 
-def rip_track(device, cd, track, fmt, should_stop, replace=False):
-    """Copy one track off the CD (cdparanoia, which corrects scratches) and
-    save it with its names (ffmpeg). Returns the file's path. A file
-    already there is only written over with replace."""
+def rip_command(device, number, wav, correct=True):
+    """What copies one track off the CD. cdparanoia reads everything more
+    than once, compares it and corrects what differs (scratches). Without
+    correct it reads each part once (-Z), which is a lot faster."""
+    return ["cdparanoia", "-q", *([] if correct else ["-Z"]), "-d", device, "-w", str(number), wav]
+
+
+def rip_track(device, cd, track, fmt, should_stop, replace=False, correct=True):
+    """Copy one track off the CD (rip_command) and save it with its names
+    (ffmpeg). Returns the file's path. A file already there is only
+    written over with replace."""
     out = rip_path(cd, track, fmt)
     if os.path.exists(out) and not replace:
         raise OSError(f"{os.path.basename(out)} is already in the Music folder. It was left "
@@ -1724,7 +1733,7 @@ def rip_track(device, cd, track, fmt, should_stop, replace=False):
     work = temp_folder("rip")
     try:
         wav = os.path.join(work, "track.wav")
-        p = subprocess.Popen(["cdparanoia", "-q", "-d", device, "-w", str(track["number"]), wav],
+        p = subprocess.Popen(rip_command(device, track["number"], wav, correct),
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                              preexec_fn=die_with_us)
         while p.poll() is None:
@@ -16135,6 +16144,11 @@ def run_gui():
             box.pack_start(lab, False, False, 6)
             box.pack_start(self.cd_format, True, True, 0)
             page.pack_start(box, False, False, 0)
+            self.cd_correct = Gtk.CheckButton.new_with_label(
+                "Correct reading errors when ripping (slower)")
+            self.cd_correct.set_active(self.prefs.get("rip_correct", True))
+            self.cd_correct.connect("toggled", self.on_rip_correct)
+            page.pack_start(self.cd_correct, False, False, 0)
             btns = self.buttons(page, [("Play", self.cd_play),
                                        ("Rip the whole CD", lambda: self.cd_rip(True)),
                                        ("Rip the selected track", lambda: self.cd_rip(False))])
@@ -16142,11 +16156,15 @@ def run_gui():
                                         ("Read the CD again", lambda: self.cd_load(True)),
                                         ("Type the names...", self.cd_type_names),
                                         ("Eject", self.cd_eject)])
-            self.add_tab(page, "_CD", [self.cd_list, self.cd_format] + btns, "cd")
+            self.add_tab(page, "_CD", [self.cd_list, self.cd_format, self.cd_correct] + btns, "cd")
             page.on_show = lambda: self.cd is None and self.cd_load(False)
 
         def on_rip_format(self, combo):
             self.prefs["rip_format"] = combo.get_active_id()
+            save_json(PREFS, self.prefs)
+
+        def on_rip_correct(self, box):
+            self.prefs["rip_correct"] = box.get_active()
             save_json(PREFS, self.prefs)
 
         def on_use_vlc(self, item):
@@ -16381,6 +16399,7 @@ def run_gui():
                     return
                 tracks = [item["track"]]
             fmt = self.cd_format.get_active_id() or "flac"
+            correct = self.cd_correct.get_active()
             cd = self.cd
             # Files already there (this CD ripped before, or another disc
             # given the same names) are only written over if you say so.
@@ -16397,7 +16416,9 @@ def run_gui():
             flag = [True]
             self.ripping = flag
             self.say(f"Ripping {len(tracks)} track{'s' * (len(tracks) != 1)} as "
-                     f"{RIP_FORMATS[fmt][0].split(':')[0]}. You can carry on meanwhile; "
+                     f"{RIP_FORMATS[fmt][0].split(':')[0]}"
+                     f"{'' if correct else ', without correcting reading errors'}. "
+                     "You can carry on meanwhile; "
                      "each track is said as it is done.")
 
             def work():
@@ -16407,7 +16428,7 @@ def run_gui():
                         break
                     try:
                         done_paths.append(rip_track(cd["device"], cd, t, fmt, lambda: not flag[0],
-                                                    bool(there)))
+                                                    bool(there), correct))
                         t["ripped"] = True
                         GLib.idle_add(step, n, t)
                     except InterruptedError:
