@@ -157,6 +157,8 @@ Pandora, YouTube, Google or Apple.
   MusicBrainz, the free music database. Rip them to FLAC, MP3, Ogg
   Vorbis or Opus, named and tagged, into your Music folder. For a clean
   CD, "Correct reading errors" can be switched off, which is a lot faster.
+  A track the drive gets stuck on for a minute is read again without
+  correcting, and you are told which one.
 - Next and previous track, skipping and speed for albums, CDs and books.
 - A sleep timer that stops playing after 15 minutes to 2 hours.
 - VLC plays CDs, and steps in by itself when mpv can't play something.

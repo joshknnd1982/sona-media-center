@@ -26,6 +26,7 @@ under the terms of the GNU General Public License, version 3 or (at your
 option) any later version. See the LICENSE file.
 """
 
+import collections
 import json
 import math
 import os
@@ -1721,10 +1722,68 @@ def rip_command(device, number, wav, correct=True):
     return ["cdparanoia", "-q", *([] if correct else ["-Z"]), "-d", device, "-w", str(number), wav]
 
 
-def rip_track(device, cd, track, fmt, should_stop, replace=False, correct=True):
-    """Copy one track off the CD (rip_command) and save it with its names
+# cdparanoia reads a place it can't make out again and again. On some CDs
+# it never gets past one, and the drive works on for hours. When nothing new
+# of a track came for this many seconds, it is stuck.
+RIP_STUCK = 60
+
+
+def uncorrected_words(numbers):
+    """Which tracks of a CD were stuck and copied without correcting, as a
+    sentence with a space before it, or nothing."""
+    if not numbers:
+        return ""
+    names = [str(n) for n in numbers]
+    names = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    return (f" Track{'s' * (len(numbers) != 1)} {names} {'was' if len(numbers) == 1 else 'were'} "
+            "copied without correcting reading errors, so listen whether "
+            f"{'it is' if len(numbers) == 1 else 'they are'} all right.")
+
+
+class CdStuck(OSError):
+    """The drive gets no further with a track."""
+
+
+def copy_track(device, number, wav, should_stop, correct):
+    """Copy one track off the CD into wav (rip_command)."""
+    p = subprocess.Popen(rip_command(device, number, wav, correct),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, preexec_fn=die_with_us)
+    # Read all the time: a pipe that is full would hold cdparanoia up.
+    said = collections.deque(maxlen=20)
+    reader = threading.Thread(target=lambda: said.extend(p.stderr), daemon=True)
+    reader.start()
+    size, since = 0, time.monotonic()
+    while p.poll() is None:
+        if should_stop():
+            end_now(p)
+            raise InterruptedError("stopped")
+        try:
+            now = os.path.getsize(wav)
+        except OSError:
+            now = 0
+        if now != size:
+            size, since = now, time.monotonic()
+        elif time.monotonic() - since >= RIP_STUCK:
+            end_now(p)
+            try:
+                # A drive in the middle of reading lets go of it only then.
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                raise OSError("the CD drive doesn't answer any more. Take the CD out, put it in "
+                              "again and try once more") from None
+            raise CdStuck(f"the CD drive got stuck at track {number}")
+        time.sleep(0.3)
+    reader.join(timeout=2)
+    if p.returncode != 0 or not os.path.exists(wav):
+        err = [ln for ln in (b.decode(errors="replace").strip() for b in list(said)) if ln]
+        raise OSError(f"the CD couldn't be read ({err[-1] if err else 'cdparanoia failed'})")
+
+
+def rip_track(device, cd, track, fmt, should_stop, replace=False, correct=True, tell=None):
+    """Copy one track off the CD (copy_track) and save it with its names
     (ffmpeg). Returns the file's path. A file already there is only
-    written over with replace."""
+    written over with replace. A track that gets stuck while reading errors
+    are corrected is copied again without; tell(track) is called then."""
     out = rip_path(cd, track, fmt)
     if os.path.exists(out) and not replace:
         raise OSError(f"{os.path.basename(out)} is already in the Music folder. It was left "
@@ -1733,17 +1792,16 @@ def rip_track(device, cd, track, fmt, should_stop, replace=False, correct=True):
     work = temp_folder("rip")
     try:
         wav = os.path.join(work, "track.wav")
-        p = subprocess.Popen(rip_command(device, track["number"], wav, correct),
-                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                             preexec_fn=die_with_us)
-        while p.poll() is None:
-            if should_stop():
-                end_now(p)
-                raise InterruptedError("stopped")
-            time.sleep(0.3)
-        if p.returncode != 0 or not os.path.exists(wav):
-            err = (p.stderr.read() or b"").decode(errors="replace").strip().splitlines()
-            raise OSError(f"the CD couldn't be read ({err[-1] if err else 'cdparanoia failed'})")
+        try:
+            copy_track(device, track["number"], wav, should_stop, correct)
+        except CdStuck:
+            if not correct:
+                raise
+            if tell:
+                tell(track)
+            if os.path.exists(wav):
+                os.remove(wav)
+            copy_track(device, track["number"], wav, should_stop, False)
         meta = {"title": track["title"], "artist": track.get("artist") or cd.get("artist", ""),
                 "album_artist": cd.get("artist", ""), "album": cd.get("album", ""),
                 "track": f"{track['number']}/{len(cd['tracks'])}", "date": cd.get("year", "")}
@@ -16422,13 +16480,17 @@ def run_gui():
                      "each track is said as it is done.")
 
             def work():
-                done_paths, error = [], None
+                done_paths, error, uncorrected = [], None, []
+
+                def tell(t):
+                    uncorrected.append(t["number"])
+                    GLib.idle_add(stuck, t)
                 for n, t in enumerate(tracks, 1):
                     if not flag[0]:
                         break
                     try:
                         done_paths.append(rip_track(cd["device"], cd, t, fmt, lambda: not flag[0],
-                                                    bool(there), correct))
+                                                    bool(there), correct, tell))
                         t["ripped"] = True
                         GLib.idle_add(step, n, t)
                     except InterruptedError:
@@ -16436,7 +16498,12 @@ def run_gui():
                     except Exception as e:  # noqa: BLE001
                         error = plain_error(e) if not isinstance(e, OSError) else e
                         break
-                GLib.idle_add(finish, done_paths, error)
+                GLib.idle_add(finish, done_paths, error, uncorrected)
+
+            def stuck(t):
+                self.say(f"Track {t['number']} got stuck on a reading error. Reading it again "
+                         "without correcting errors.")
+                return False
 
             def step(n, t):
                 self.say(f"Ripped track {t['number']}, {t['title']}. {n} of {len(tracks)}.")
@@ -16444,7 +16511,7 @@ def run_gui():
                     self.cd_show()
                 return False
 
-            def finish(paths, error):
+            def finish(paths, error, uncorrected):
                 self.ripping = None
                 if error is not None:
                     self.say(f"Ripping stopped: {error}")
@@ -16454,7 +16521,7 @@ def run_gui():
                     folder = os.path.dirname(paths[-1]) if paths else ""
                     self.say(f"Finished ripping. The files are in the Music folder, in "
                              f"{os.path.basename(os.path.dirname(folder))}, "
-                             f"{os.path.basename(folder)}.")
+                             f"{os.path.basename(folder)}." + uncorrected_words(uncorrected))
                 if paths:
                     # Music Library looks again next time it is shown.
                     self.library = None

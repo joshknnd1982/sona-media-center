@@ -1,6 +1,6 @@
 # tests/cd-rip-test.py: ripping a CD, with and without correcting reading
 # errors. cdparanoia and ffmpeg are stand-ins, so it needs no CD and no
-# drive, only Python:
+# drive, only Python. Also a drive that gets stuck in the middle of a track:
 #
 #     python3 tests/cd-rip-test.py
 #
@@ -28,11 +28,21 @@ os.environ["XDG_MUSIC_DIR"] = os.path.join(scratch, "Music")
 bin_dir = os.path.join(scratch, "bin")
 os.makedirs(bin_dir)
 ran = os.path.join(scratch, "ran")
+
+
+def drive(does=""):
+    """What the CD drive does before the track is there, in shell words."""
+    with open(os.path.join(scratch, "drive"), "w") as f:
+        f.write(does + "\n")
+
+
+drive()
 for name in ("cdparanoia", "ffmpeg", "spd-say"):
     path = os.path.join(bin_dir, name)
     with open(path, "w") as f:
         # The last word is the file to make.
         f.write(f'#!/bin/sh\necho "{name} $*" >> "{ran}"\nfor last; do :; done\n'
+                + (f'. "{scratch}/drive"\n' if name == "cdparanoia" else "")
                 + ('echo sound > "$last"\n' if name != "spd-say" else ""))
     os.chmod(path, 0o755)
 os.environ["PATH"] = bin_dir + ":" + os.environ["PATH"]
@@ -75,6 +85,59 @@ check("switched off, cdparanoia reads everything once (-Z)", "-Z" in line, line)
 check("and the track is saved the same way",
       out.endswith("Someone/Something/02 Two.flac") and os.path.exists(out), out)
 
+# ----- a drive that gets stuck -----
+
+mc.RIP_STUCK = 1.5
+# Correcting, it stays at one place for good; reading once, it gets past it.
+STUCK = 'case "$*" in *-Z*) ;; *) echo some > "$last"; exec sleep 60 ;; esac'
+ALWAYS_STUCK = 'echo some > "$last"; exec sleep 60'
+
+
+def rip(track=0, seconds=12, **more):
+    """rip_track, stopped if it hangs: (the file or the error, what was told,
+    how often cdparanoia ran and how the last time)."""
+    told, end = [], time.monotonic() + seconds
+    try:
+        got = mc.rip_track("/dev/sr9", cd, cd["tracks"][track], "flac",
+                           lambda: time.monotonic() > end, replace=True, **more, tell=told.append)
+    except OSError as e:
+        got = e
+    with open(ran) as f:
+        times = [ln.split() for ln in f if ln.startswith("cdparanoia")]
+    os.remove(ran)
+    return got, told, times
+
+
+def saved(got):
+    return isinstance(got, str) and os.path.exists(got)
+
+
+drive(STUCK)
+got, told, times = rip()
+check("a track that gets stuck is read again without correcting", saved(got) and len(times) == 2
+      and "-Z" not in times[0] and "-Z" in times[1], (got, times))
+check("and that is told, once", told == [cd["tracks"][0]], told)
+drive(ALWAYS_STUCK)
+got, told, times = rip()
+check("stuck that way too, it ends with words instead of hanging", isinstance(got, OSError)
+      and not isinstance(got, InterruptedError) and "stuck" in str(got) and len(times) == 2, (got, times))
+got, told, times = rip(correct=False)
+check("without correcting from the start, it is not tried a second time", isinstance(got, OSError)
+      and "stuck" in str(got) and len(times) == 1 and not told, (got, times))
+drive('for i in 1 2 3 4 5 6; do echo more >> "$last"; sleep 0.6; done')
+got, told, times = rip()
+check("a slow drive that gets on is left alone", saved(got) and len(times) == 1 and not told, (got, times))
+drive('i=0; while [ $i -lt 4000 ]; do echo "a line about a scratch that goes on and on, number $i" >&2; i=$((i+1)); done')
+got, told, times = rip()
+check("a lot of error output does not hold it up", saved(got) and len(times) == 1, (got, times))
+drive('echo "first" >&2; echo "no disc in the drive" >&2; exit 1')
+got, told, times = rip()
+check("when it fails, its last words are said", "no disc in the drive" in str(got) and len(times) == 1, got)
+drive(ALWAYS_STUCK)
+got, told, times = rip(seconds=0.5)
+check("stopping by hand still works while it is stuck", isinstance(got, InterruptedError)
+      and len(times) == 1, (got, times))
+drive()
 
 
 def look():
@@ -106,6 +169,17 @@ def look():
         check("corrected" if on else "without correcting, and that is said",
               ("-Z" in cdparanoia_ran()) is not on
               and any("without correcting" in t for t in said) is not on, said)
+    drive(STUCK)
+    said.clear()
+    win.cd_rip(True)
+    check("a CD with stuck tracks is ripped to its end",
+          wait(lambda: any("Finished ripping" in t for t in said), 30), said)
+    check("each stuck track is said when it happens",
+          sum("got stuck" in t for t in said) == 2, said)
+    check("and at the end, which ones were not corrected",
+          any("Finished ripping" in t and "Tracks 1 and 2 were copied without correcting" in t
+              for t in said), said)
+    drive()
 
 
 if sys.argv[1:] == ["window"]:
